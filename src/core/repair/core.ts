@@ -370,9 +370,11 @@ function repairAttemptId(
  * Deterministic per-item request id: a rerun after a crash replays the same
  * admission while it is pending (or committed by default), and advances to a
  * new attempt id after a terminal failure (`failed`, `conflict`, `cancelled`),
- * or after `committed` when `opts.advanceOnCommitted` is true (#11105).
- * Probes attempt ids in lightweight `(request_id, state)` batches without
- * loading receipt `intent` payloads, preserving first-missing-or-reusable
+ * after a committed `put_page` explicitly skipped as a no-op (other committed
+ * receipts remain stable replays), or after `committed` when
+ * `opts.advanceOnCommitted` is true (#11105).
+ * Probes attempt ids in batched `(request_id, state, operation, outcome)` reads
+ * without loading receipt `intent` payloads, preserving first-missing-or-reusable
  * attempt order. An item's cursor is part of the id, so two items that write
  * the same page at the same revision (two facts of one page) never share one.
  */
@@ -388,14 +390,18 @@ export async function repairRequestId(
   const advanceOnCommitted = opts?.advanceOnCommitted === true;
   for (let base = 0; ; base += REPAIR_REQUEST_PROBE_BATCH) {
     const ids = Array.from({ length: REPAIR_REQUEST_PROBE_BATCH }, (_, offset) => repairAttemptId(kind, item, revision, base + offset));
-    const rows = await ctx.engine.executeRaw<{ request_id: string; state: RequestState }>(
-      'SELECT request_id::text AS request_id, state FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=ANY($3::uuid[])',
+    const rows = await ctx.engine.executeRaw<{ request_id: string; state: RequestState; operation: string; outcome: Record<string, unknown> | null }>(
+      'SELECT request_id::text AS request_id, state, operation, outcome FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=ANY($3::uuid[])',
       [principal.kind, principal.id, ids],
     );
-    const stateById = new Map(rows.map(row => [row.request_id, row.state]));
+    const rowById = new Map(rows.map(row => [row.request_id, row]));
     for (const id of ids) {
-      const state = stateById.get(id);
-      if (!state || !isTerminal({ state }) || (!advanceOnCommitted && state === 'committed')) return id;
+      const row = rowById.get(id);
+      if (!row || !isTerminal(row)) return id;
+      if (row.state !== 'committed') continue;
+      const committedSkippedNoopPage = row.operation === 'put_page'
+        && row.outcome?.status === 'skipped' && row.outcome?.noop === true;
+      if (!advanceOnCommitted && !committedSkippedNoopPage) return id;
     }
   }
 }
